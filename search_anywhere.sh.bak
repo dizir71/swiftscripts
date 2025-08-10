@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+#
+# SearchAnywhere – Schnelle, fehlertolerante Suche in Dateien und Dateinamen
+# Unterstützt rg, rga, fd, find, optional OCR für PDFs
+# Version: 2025-08-10
+# Autor: Roland Simmer (angepasst & optimiert)
+#
+
+set -euo pipefail
+
+### === KONFIGURATION ===
+PREOCR_MAX=40               # Max. Anzahl an OCR-Dateien im Vorab-Scan
+RG_DEFAULT_ARGS="--hidden --ignore-case --no-heading --line-number --color=always"
+FD_DEFAULT_ARGS="--hidden --color=always"
+OCR_TMP_DIR="/tmp/searchanywhere_ocr"
+
+### === FUNKTION: Hilfetext ===
+usage() {
+    cat <<EOF
+SearchAnywhere – flexible Suche in Dateien und Inhalten
+
+Verwendung:
+  $0 [--dotglob] [--allow-install] [--ocr] [--pre-ocr] [--rga]
+
+Optionen:
+  --dotglob         Einschließen von versteckten Dateien/Ordnern (.*)
+  --allow-install   Automatische Installation fehlender Tools (brew)
+  --ocr             OCR-Suche auf PDFs (nur rga)
+  --pre-ocr         OCR-Vorschau für Bild-PDFs (Limit $PREOCR_MAX Dateien)
+  --rga             rga statt rg verwenden (PDF/Office-Unterstützung)
+EOF
+    exit 0
+}
+
+### === FUNKTION: Prüfen ob Tool existiert ===
+check_tool() {
+    local tool="$1"
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        if [[ "${ALLOW_INSTALL:-false}" == "true" ]]; then
+            echo "[INSTALL] $tool fehlt – versuche Installation..."
+            brew install "$tool"
+        else
+            echo "[FEHLT] $tool ist nicht installiert. Abbruch."
+            exit 1
+        fi
+    fi
+}
+
+### === FUNKTION: Hauptsuche ===
+run_search() {
+    local search_term="$1"
+    local scope="${SCOPE_PATH:-$HOME}"
+    local mode="${MODE_FILE:-0}"  # 0 = Inhalte, 1 = Dateinamen
+
+    echo "=== SearchAnywhere Script gestartet ==="
+    echo "Suchbereich (SCOPE_PATH): $scope"
+    echo "Suchmodus (MODE_FILE): $mode"
+    echo "USE_RGA: ${USE_RGA:-false}"
+    echo "USE_OCR: ${USE_OCR:-false}"
+    echo "DO_PREOCR: ${DO_PREOCR:-false} (PREOCR_MAX=$PREOCR_MAX)"
+    echo "FORCE_DOTGLOB: ${FORCE_DOTGLOB:-false}"
+    echo "ALLOW_INSTALL: ${ALLOW_INSTALL:-false}"
+    echo "========================================"
+
+    if [[ "$mode" -eq 0 ]]; then
+        # Inhalte durchsuchen
+        if [[ "${USE_RGA:-false}" == "true" ]]; then
+            check_tool rga
+            rga $RG_DEFAULT_ARGS "$search_term" "$scope"
+        else
+            check_tool rg
+            rg $RG_DEFAULT_ARGS "$search_term" "$scope"
+        fi
+    else
+        # Dateinamen durchsuchen
+        if command -v fd >/dev/null 2>&1; then
+            fd $FD_DEFAULT_ARGS "$search_term" "$scope"
+        else
+            find "$scope" -type f -iname "*$search_term*"
+        fi
+    fi
+}
+
+### === ARGUMENTE PARSEN ===
+ALLOW_INSTALL=false
+FORCE_DOTGLOB=false
+USE_RGA=false
+USE_OCR=false
+DO_PREOCR=false
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --help|-h) usage ;;
+        --allow-install) ALLOW_INSTALL=true ;;
+        --dotglob) FORCE_DOTGLOB=true ;;
+        --ocr) USE_OCR=true ;;
+        --pre-ocr) DO_PREOCR=true ;;
+        --rga) USE_RGA=true ;;
+        *) SEARCH_TERM="$1" ;;
+    esac
+    shift
+done
+
+### === DOTGLOB HANDLING ===
+if [[ "$FORCE_DOTGLOB" == "true" ]]; then
+    shopt -s dotglob
+else
+    shopt -u dotglob
+fi
+
+### === TOOLS PRÜFEN ===
+check_tool fzf
+check_tool rg
+check_tool fd
+
+### === SUCHBEGRIFF ABFRAGEN, falls nicht angegeben ===
+if [[ -z "${SEARCH_TERM:-}" ]]; then
+    echo "Bitte Suchbegriff eingeben:"
+    read -r SEARCH_TERM
+fi
+
+### === SUCHE AUSFÜHREN ===
+run_search "$SEARCH_TERM"

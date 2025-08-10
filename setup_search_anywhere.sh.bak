@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Farben
+BOLD="$(tput bold || true)"; RESET="$(tput sgr0 || true)"
+
+echo "${BOLD}SearchAnywhere – Installer${RESET}"
+echo
+echo "Installationsziel wählen:"
+echo "  1) Nur für mich (empfohlen) →  ~/info/scripts/search_anywhere.sh"
+echo "  2) Für alle Benutzer        →  /usr/local/bin/search_anywhere.sh (sudo)"
+read -rp "Auswahl [1/2]: " CHOICE
+
+TARGET=""
+if [[ "${CHOICE:-1}" == "2" ]]; then
+  TARGET="/usr/local/bin/search_anywhere.sh"
+  if ! command -v sudo >/dev/null 2>&1; then
+    echo "sudo ist erforderlich für die Systeminstallation."
+    exit 1
+  fi
+  echo "→ Admin-Rechte anfordern (sudo -v)…"
+  sudo -v
+else
+  TARGET="$HOME/info/scripts/search_anywhere.sh"
+fi
+
+# Dependencies (minimal)
+need_cmd() { command -v "$1" >/dev/null 2>&1; }
+MISSING=()
+for c in fzf rg fd; do need_cmd "$c" || MISSING+=("$c"); done
+
+if ((${#MISSING[@]})); then
+  echo
+  echo "Fehlende Tools: ${MISSING[*]}"
+  read -rp "Mit Homebrew installieren? [Y/n]: " BREWOK
+  BREWOK=${BREWOK:-Y}
+  if [[ "$BREWOK" =~ ^[Yy]$ ]]; then
+    if ! command -v brew >/dev/null 2>&1; then
+      echo "Homebrew nicht gefunden. Bitte zuerst installieren: https://brew.sh"
+      exit 1
+    fi
+    brew install "${MISSING[@]}"
+  else
+    echo "Abbruch: benötigte Tools nicht vorhanden."
+    exit 1
+  fi
+fi
+
+# Optional PDF/Office (rga/OCR)
+echo
+echo "Optionale PDF/Office-Suche (ripgrep-all) & OCR?"
+read -rp "rga + ocrmypdf + tesseract + poppler installieren? [y/N]: " RGAOK
+if [[ "$RGAOK" =~ ^[Yy]$ ]]; then
+  brew install ripgrep-all ocrmypdf tesseract poppler || true
+fi
+
+# Zielordner anlegen
+if [[ "$TARGET" == "$HOME"* ]]; then
+  mkdir -p "$(dirname "$TARGET")"
+else
+  sudo mkdir -p "$(dirname "$TARGET")"
+fi
+
+# Script-Inhalt schreiben (nur überschreiben, wenn nicht existiert)
+if [[ -e "$TARGET" ]]; then
+  echo
+  echo "Hinweis: $TARGET existiert bereits – wird NICHT überschrieben."
+else
+  echo
+  echo "→ Schreibe Script nach $TARGET …"
+  TMP="$(mktemp)"
+  cat >"$TMP" <<'SH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# -----------------------
+# SearchAnywhere (Kern)
+# Flags:
+#   --rga        PDF/Office via ripgrep-all statt rg
+#   --ocr        OCR-Preview für Bild-PDFs öffnen (optional)
+#   --preocr     vorab OCR auf Bild-PDFs laufen lassen (kostet Zeit)
+#   --preocr-max N  Limit für Pre-OCR-Dateien
+#   --dotglob    versteckte Dateien (.*) in Globs einbeziehen
+#   --install    fehlende Tools mit brew installieren
+# ENV:
+#   SCOPE_PATH   Suchbereich (Ordner). Default: $HOME
+#   MODE_FILE    1 = Dateinamen (fd/find), 0 = Inhalte (rg/rga). Default: 0
+# -----------------------
+
+# Farben
+bold() { tput bold 2>/dev/null || true; }
+reset() { tput sgr0 2>/dev/null || true; }
+
+# Tools prüfen / ggf. installieren
+need_tool() { command -v "$1" >/dev/null 2>&1; }
+
+install_missing() {
+  local miss=()
+  for t in fzf rg fd; do need_tool "$t" || miss+=("$t"); done
+  if ((${#miss[@]})); then
+    if [[ "${DO_INSTALL:-0}" == "1" ]]; then
+      if command -v brew >/dev/null 2>&1; then
+        brew install "${miss[@]}"
+      else
+        echo "Homebrew fehlt. Bitte zuerst installieren: https://brew.sh"
+        exit 2
+      fi
+    else
+      echo "Fehlende Tools: ${miss[*]} – starte mit --install zum automatischen Installieren."
+      exit 2
+    fi
+  fi
+}
+
+# Flags parsen
+USE_RGA=0; USE_OCR=0; DO_PREOCR=0; PREOCR_MAX=40; FORCE_DOTGLOB=0; DO_INSTALL=0
+while (( $# )); do
+  case "$1" in
+    --rga) USE_RGA=1 ;;
+    --ocr) USE_OCR=1 ;;
+    --preocr) DO_PREOCR=1 ;;
+    --preocr-max) PREOCR_MAX="${2:-40}"; shift ;;
+    --dotglob) FORCE_DOTGLOB=1 ;;
+    --install) DO_INSTALL=1 ;;
+    *) echo "Unbekanntes Flag: $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+install_missing
+
+# dotglob
+if [[ "$FORCE_DOTGLOB" == "1" ]]; then
+  shopt -s dotglob || true
+fi
+
+SCOPE="${SCOPE_PATH:-$HOME}"
+MODE_FILE="${MODE_FILE:-0}"   # 0=Inhalte, 1=Dateinamen
+TMPDIR="${TMPDIR:-/tmp}"
+
+echo
+echo "$(bold)SearchAnywhere$(reset) – Bereich: $SCOPE  |  Modus: $([[ "$MODE_FILE" == "1" ]] && echo Dateinamen || echo Inhalte)"
+
+# Muster ggf. einlesen (wenn stdin von App kommt, ist bereits 1 Zeile da)
+PATTERN=""
+if [[ "$MODE_FILE" == "0" ]]; then
+  if IFS= read -r -t 0.1 PATTERN_IN; then
+    PATTERN="$PATTERN_IN"
+  else
+    read -rp "Inhalts-Muster (regex/leer=breit): " PATTERN
+  fi
+fi
+
+# Kommandos bauen
+if [[ "$MODE_FILE" == "1" ]]; then
+  # Dateinamen
+  if need_tool fd; then
+    CMD=(fd . "$SCOPE" --hidden --follow --exclude ".git")
+  else
+    CMD=(find "$SCOPE" -type f)
+  fi
+else
+  # Inhalte
+  if [[ "$USE_RGA" == "1" ]] && need_tool rga; then
+    CMD=(rga --line-number --no-heading --color=never)
+    [[ -n "$PATTERN" ]] && CMD+=("$PATTERN")
+    CMD+=("$SCOPE")
+  else
+    CMD=(rg --line-number --no-heading --color=never)
+    [[ -n "$PATTERN" ]] && CMD+=("$PATTERN")
+    CMD+=("$SCOPE")
+  fi
+fi
+
+# Ausführen + fzf
+if [[ "$MODE_FILE" == "1" ]]; then
+  "${CMD[@]}" | fzf --height 80% --reverse --prompt="Datei > " \
+    --preview='[[ -f {} ]] && (bat --style=plain --color=always {} 2>/dev/null || sed -n "1,200p" {})'
+else
+  "${CMD[@]}" | fzf --height 80% --reverse --prompt="Inhalt > " \
+    --delimiter : --with-nth=1,2,4.. --preview='
+      F="{}"; P=$(cut -d: -f1 <<<"$F"); L=$(cut -d: -f2 <<<"$F");
+      [[ -f "$P" ]] && bat --style=numbers --color=always --highlight-line "$L" "$P" 2>/dev/null || true'
+fi
+SH
+
+  if [[ "$TARGET" == "$HOME"* ]]; then
+    mv "$TMP" "$TARGET"
+    chmod +x "$TARGET"
+  else
+    sudo mv "$TMP" "$TARGET"
+    sudo chmod +x "$TARGET"
+  fi
+  echo "✔ Installiert: $TARGET"
+fi
+
+# Optional: Symlink in /usr/local/bin, wenn user-scope und Ordner im PATH
+if [[ "$TARGET" == "$HOME"* ]]; then
+  if [[ ":$PATH:" == *":$HOME/.local/bin:"* ]]; then
+    mkdir -p "$HOME/.local/bin"
+    ln -sf "$TARGET" "$HOME/.local/bin/search_anywhere.sh"
+    echo "Symlink: $HOME/.local/bin/search_anywhere.sh"
+  fi
+fi
+
+echo
+echo "${BOLD}Fertig.${RESET} Du kannst das Script testen mit:"
+echo "  \"$TARGET\" --dotglob"
