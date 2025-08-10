@@ -3,3 +3,14 @@ credentials.json
 *.pem
 *.p12
 *.env
+# Secrets & Credentials
+credentials.json
+*.key
+*.pem
+*.p12
+*.env
+.env.*
+# Build/Cache
+__pycache__/
+*.pyc
+.DS_Store
